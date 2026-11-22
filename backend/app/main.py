@@ -7,9 +7,11 @@ from ai_services.core.config import settings
 try:
     from app.api.voice import router as voice_router
     from app.database import close_database, init_database
+    from app.auth import router as auth_router
 except ModuleNotFoundError:
     from backend.app.api.voice import router as voice_router
     from backend.app.database import close_database, init_database
+    from backend.app.auth import router as auth_router
 
 
 @asynccontextmanager
@@ -34,6 +36,7 @@ app.add_middleware(
 )
 
 app.include_router(voice_router)
+app.include_router(auth_router)
 
 
 @app.get("/health")

@@ -49,7 +49,104 @@ the `voice_messages` table automatically. To use a different SQLite file, set
 6. Available transcripts are written to SQLite. Closing the WebSocket closes
    the Gemini session and releases the active-session slot.
 
-## 3. WebSocket contract
+### Provider and orchestration boundary
+
+Gemini Live remains the existing provider adapter and currently owns ASR, LLM
+reasoning, and TTS in a single live session. It intentionally does not implement
+the separate ASR, LLM, and TTS interfaces.
+
+Future providers can implement the Protocols in
+`ai_services/voice/interfaces.py`:
+
+- `ASRProvider.transcribe_stream()` for provider audio frames and transcripts.
+- `LLMProvider.generate_stream()` for contextual text generation.
+- `TTSProvider.synthesize_stream()` for text to provider audio frames.
+
+These interfaces allow future orchestration code to depend on provider-neutral
+operations. They do not integrate a new ASR, LLM, or TTS provider in this phase.
+
+### Phase 2 ASR adapter
+
+The independent Gemini Live ASR adapter is in
+`ai_services/voice/providers/gemini_live_asr.py`. It does not replace or alter
+the existing Gemini Live conversational service.
+
+The adapter uses native Gemini Live text transcription, 16 kHz mono PCM16 audio,
+optional language hints for `en`, `yo`, `ha`, and `ig`, interim/final
+transcription segments, and automatic language detection when no language is
+provided.
+
+Phase 2 ASR is not yet connected to the `/ws/voice` route. The existing
+conversational WebSocket remains unchanged and continues to use Gemini Live
+independently.
+
+### Phase 3 LLM adapter
+
+The independent Gemini Flash text service is in
+`ai_services/voice/providers/gemini_flash_llm.py`. It follows the existing
+`LLMProvider` interface and does not change `/ws/voice`.
+
+Conversation context is maintained in `ConversationContextStore`, keyed by
+voice-session ID. It is bounded by `GEMINI_LLM_HISTORY_LIMIT` and can be cleared
+when a session ends. The adapter supports `en`, `yo`, `ha`, and `ig` language
+instructions and exposes streamed text plus a structured complete response.
+
+### Phase 4 TTS adapter
+
+The independent Gemini 3.8 Flash TTS adapter is in
+`ai_services/voice/providers/gemini_tts.py`. It follows the existing
+`TTSProvider` interface and is not integrated into `/ws/voice`.
+
+Streaming Gemini TTS returns headerless mono signed PCM16 audio at 24 kHz.
+Text is aggregated from the interface stream, then genuine provider audio
+chunks are yielded in response order.
+
+### Phase 5 pipeline orchestrator
+
+`ai_services/voice/pipeline.py` provides an independent `VoicePipeline` that
+executes ASR → LLM → TTS.
+
+It accepts a session ID and async PCM audio frames, resolves the selected or
+detected language, loads isolated conversation context, calls all providers,
+returns a structured result, and updates history only after the complete
+pipeline succeeds.
+
+The orchestrator is intentionally not attached to `/ws/voice`. Gemini Live
+and the existing WebSocket route remain unchanged until a later integration
+phase.
+
+## 3. Voice mode selection
+
+`/ws/voice` supports two modes:
+
+- `gemini_live` (default): preserves the existing continuous Gemini Live
+  conversation behavior.
+- `pipeline`: uses independent ASR → LLM → TTS orchestration.
+
+Set the mode with `voice_mode` or `mode`:
+
+```text
+ws://localhost:8000/ws/voice?user_id=<id>&conversation_id=<id>&voice_mode=pipeline&language=en
+```
+
+`voice_mode=gemini_live` remains the default so existing frontend connections
+continue to use Gemini Live unless they explicitly choose pipeline mode.
+
+In pipeline mode, accumulate PCM16 chunks and send `{"type":"audio_end"}` to
+start one complete utterance request. Pipeline mode does not stream continuous
+ASR incrementally through the WebSocket; it is a complete-utterance interaction.
+
+Pipeline-only JSON extensions:
+
+- `{"type":"set_language","language":"yo"}`
+- `{"type":"language_selected","language":"yo"}`
+- `{"type":"response","role":"assistant","text":"...","language":"yo"}`
+- `{"type":"turn_complete","timings":{...}}`
+
+The existing `ping`, `close`, raw binary, `audio`, `audio_end`, and transcript
+protocol messages remain backward-compatible.
+
+## 4. WebSocket contract
 
 ### Connect
 
@@ -145,7 +242,7 @@ ws.close();
 This smoke test requires a valid Gemini API key and network access to Gemini.
 Without them, the health check can pass but no live voice session can connect.
 
-## 4. Frontend handoff checklist
+## 5. Frontend handoff checklist
 
 - Build a WebSocket URL from the API base URL (`ws` for local HTTP, `wss` for
   HTTPS) and URL-encode both identifiers.
@@ -168,7 +265,7 @@ Without them, the health check can pass but no live voice session can connect.
 - Use the real authenticated user identity when authentication is integrated.
   Do not treat query-string `user_id` as proof of identity.
 
-## 5. Errors and operational notes
+## 6. Errors and operational notes
 
 | Code | Meaning / client action |
 | --- | --- |

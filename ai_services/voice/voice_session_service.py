@@ -60,6 +60,26 @@ class VoiceSessionManager:
     def get_active_session_for_user(self, user_id: str) -> VoiceSession | None:
         return self._sessions_by_user.get(user_id)
 
+    def get_session_for_user(
+        self,
+        session_id: str,
+        user_id: str,
+    ) -> VoiceSession | None:
+        session = self._sessions_by_id.get(session_id)
+        if session is None or session.user_id != user_id:
+            return None
+        return session
+
+    def close_session_for_user(
+        self,
+        session_id: str,
+        user_id: str,
+    ) -> bool:
+        session = self.get_session_for_user(session_id, user_id)
+        if session is None:
+            return False
+        return self.close_session(session_id)
+
     def is_expired(self, session_id: str) -> bool:
         session = self._sessions_by_id.get(session_id)
         if session is None:
@@ -75,6 +95,8 @@ class VoiceSessionManager:
             return False
 
         session.active = False
+        if session.provider_task is not None and not session.provider_task.done():
+            session.provider_task.cancel()
         self._sessions_by_id.pop(session_id, None)
         if self._sessions_by_user.get(session.user_id) is session:
             self._sessions_by_user.pop(session.user_id, None)

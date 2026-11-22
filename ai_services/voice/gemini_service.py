@@ -13,6 +13,13 @@ logger = logging.getLogger(__name__)
 
 
 class Gemini_Voice_Service:
+    """Gemini Live provider adapter.
+
+    Gemini Live owns ASR, LLM, and TTS in one provider session, so it intentionally
+    does not implement the separate ASR/LLM/TTS Protocols. Those interfaces are for
+    future replaceable providers and orchestration; this class remains the direct
+    Gemini Live transport adapter.
+    """
     def __init__(
         self,
         api_key: str | None = None,
@@ -44,17 +51,24 @@ class Gemini_Voice_Service:
     async def connect(self,):
         if self.session is not None:
            return self.session
-        self.session_cm=self.client.aio.live.connect(
-            model=self.model,
-            config=self.config
-        )
-        self.session = await self.session_cm.__aenter__()
+        try:
+            self.session_cm = self.client.aio.live.connect(
+                model=self.model,
+                config=self.config,
+            )
+            self.session = await self.session_cm.__aenter__()
+        except BaseException:
+            self.session = None
+            self.session_cm = None
+            raise
         logger.info("Connected Gemini Live session using model %s", self.model)
         return self.session
     async def close(self) -> None:
         if self.session_cm is not None:
             try:
                 await self.session_cm.__aexit__(None, None, None)
+            except Exception:
+                logger.exception("Failed to close Gemini Live session")
             finally:
                 self.session = None
                 self.session_cm = None

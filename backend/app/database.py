@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 from ai_services.core.config import settings
@@ -29,7 +30,7 @@ def _connection() -> sqlite3.Connection:
 
 
 def init_database() -> None:
-    with _connection() as connection:
+    with closing(_connection()) as connection:
         connection.execute(
             """
             CREATE TABLE IF NOT EXISTS voice_messages (
@@ -46,6 +47,7 @@ def init_database() -> None:
             "CREATE INDEX IF NOT EXISTS idx_voice_messages_conversation "
             "ON voice_messages(conversation_id, created_at)"
         )
+        connection.commit()
 
 
 def close_database() -> None:
@@ -59,7 +61,7 @@ async def save_voice_message(
     content: str,
 ) -> None:
     def save() -> None:
-        with _connection() as connection:
+        with closing(_connection()) as connection:
             connection.execute(
                 """
                 INSERT INTO voice_messages(conversation_id, user_id, role, content)
@@ -67,5 +69,6 @@ async def save_voice_message(
                 """,
                 (conversation_id, user_id, role, content),
             )
+            connection.commit()
 
     await asyncio.to_thread(save)
