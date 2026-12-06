@@ -1,5 +1,5 @@
 import logging
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 
 import httpx2
 from google import genai
@@ -73,11 +73,11 @@ def _build_contents(
     return contents
 
 
-def generate_medical_response(
+def _provider_request(
     message: str,
     language: str,
-    history: Sequence[dict[str, str]] | None = None,
-) -> str:
+    history: Sequence[dict[str, str]] | None,
+) -> tuple[genai.Client, list[types.Content], types.GenerateContentConfig]:
     if language not in LANGUAGE_NAMES:
         raise ValueError("Unsupported language. Use en, yo, ha, or ig.")
     if not settings.gemini_api_key or settings.gemini_api_key.startswith("your-"):
@@ -87,17 +87,40 @@ def generate_medical_response(
         f"{MEDICAL_SYSTEM_INSTRUCTION}\n\n"
         f"The selected response language is {LANGUAGE_NAMES[language]} ({language})."
     )
+    return (
+        genai.Client(api_key=settings.gemini_api_key),
+        _build_contents(message, history),
+        types.GenerateContentConfig(system_instruction=system_instruction),
+    )
+
+
+def open_medical_response_stream(
+    message: str,
+    language: str,
+    history: Sequence[dict[str, str]] | None = None,
+) -> Iterator[str]:
+    """Yield Gemini text chunks as they arrive; raise GeminiServiceError mid-stream."""
+    client, contents, config = _provider_request(message, language, history)
     try:
-        client = genai.Client(api_key=settings.gemini_api_key)
-        response = client.models.generate_content(
+        for chunk in client.models.generate_content_stream(
             model=settings.gemini_model,
-            contents=_build_contents(message, history),
-            config=types.GenerateContentConfig(system_instruction=system_instruction),
-        )
+            contents=contents,
+            config=config,
+        ):
+            if chunk.text:
+                yield chunk.text
     except (errors.APIError, httpx2.HTTPError) as exc:
-        logger.warning("Gemini request failed: %s", exc.__class__.__name__)
+        logger.warning("Gemini stream failed: %s", exc.__class__.__name__)
         raise GeminiServiceError("The Gemini service request failed.") from exc
 
-    if not response.text or not response.text.strip():
+
+def generate_medical_response(
+    message: str,
+    language: str,
+    history: Sequence[dict[str, str]] | None = None,
+) -> str:
+    answer = "".join(open_medical_response_stream(message, language, history)).strip()
+    if not answer:
         raise GeminiServiceError("Gemini returned an empty response.")
-    return response.text.strip()
+    return answer
+

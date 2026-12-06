@@ -29,8 +29,20 @@ Example request:
 ```
 
 Supported `language` values are `en` (English), `yo` (Yoruba), `ha` (Hausa),
-and `ig` (Igbo). A response includes a `conversation_id` and assistant
-`response`. Send that `conversation_id` with later requests to continue the
+and `ig` (Igbo). The reply is streamed as Server-Sent Events
+(`text/event-stream`); each frame is a `data:` line holding one JSON object:
+
+```
+data: {"type":"delta","text":"Headaches can"}
+
+data: {"type":"complete","conversation_id":"returned-uuid"}
+```
+
+`delta` frames carry the reply text as it is generated. A single `complete`
+frame ends a successful turn and carries the `conversation_id`; it is sent only
+after the turn is saved. A failure after streaming has started arrives as
+`{"type":"error","message":"..."}` with no `complete` frame, and no turn is
+saved. Send the `conversation_id` with later requests to continue the
 conversation:
 
 ```json

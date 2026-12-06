@@ -18,8 +18,3 @@ class ChatRequest(BaseModel):
         if not normalized:
             raise ValueError("Message cannot be blank")
         return normalized
-
-
-class ChatResponse(BaseModel):
-    conversation_id: UUID
-    response: str

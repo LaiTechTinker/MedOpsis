@@ -1,4 +1,5 @@
 import { API_BASE_URL } from './api.js'
+import { readEvents } from './sse.js'
 
 export class ChatApiError extends Error {
   constructor(message, { status = 0, fieldErrors = {} } = {}) {
@@ -25,6 +26,7 @@ export async function sendChatMessage({
   conversationId,
   token,
   signal,
+  onDelta,
 }) {
   if (!token) {
     throw new ChatApiError('Your session has expired. Please sign in again.', {
@@ -40,7 +42,7 @@ export async function sendChatMessage({
     response = await fetch(`${API_BASE_URL}/api/chat`, {
       method: 'POST',
       headers: {
-        Accept: 'application/json',
+        Accept: 'text/event-stream',
         'Content-Type': 'application/json',
         Authorization: `Bearer ${token}`,
       },
@@ -56,19 +58,15 @@ export async function sendChatMessage({
     )
   }
 
-  let data
-  try {
-    data = await response.json()
-  } catch {
-    throw new ChatApiError(
-      'The server returned an unexpected response. Please try again.',
-      { status: response.status },
-    )
-  }
-
   if (!response.ok) {
+    let data
+    try {
+      data = await response.json()
+    } catch {
+      data = null
+    }
     const detail = validationDetails(data?.detail)
-    const message =
+    const errorMessage =
       response.status === 401
         ? 'Your session has expired. Please sign in again.'
         : response.status === 502 || response.status === 503
@@ -76,24 +74,65 @@ export async function sendChatMessage({
           : response.status >= 500
             ? 'The medical AI service is temporarily unavailable. Please try again.'
             : detail || 'Your message could not be sent.'
-    throw new ChatApiError(message, { status: response.status })
+    throw new ChatApiError(errorMessage, { status: response.status })
   }
 
-  if (
-    !data ||
-    typeof data !== 'object' ||
-    typeof data.conversation_id !== 'string' ||
-    !data.conversation_id ||
-    typeof data.response !== 'string' ||
-    !data.response.trim()
-  ) {
+  const reader = response.body?.getReader()
+  if (!reader) {
     throw new ChatApiError('The server returned an unexpected chat response.', {
       status: response.status,
     })
   }
 
-  return {
-    conversationId: data.conversation_id,
-    response: data.response,
+  const decoder = new TextDecoder()
+  let buffer = ''
+  let completedId = null
+
+  try {
+    for (;;) {
+      const { value, done } = await reader.read()
+      if (done) break
+      buffer = readEvents(
+        buffer + decoder.decode(value, { stream: true }),
+        (event) => {
+          if (event.type === 'delta' && typeof event.text === 'string') {
+            onDelta?.(event.text)
+          } else if (
+            event.type === 'complete' &&
+            typeof event.conversation_id === 'string' &&
+            event.conversation_id
+          ) {
+            completedId = event.conversation_id
+          } else if (event.type === 'error') {
+            throw new ChatApiError(
+              typeof event.message === 'string' && event.message
+                ? event.message
+                : 'The medical AI service is temporarily unavailable.',
+              { status: 502 },
+            )
+          }
+        },
+      )
+    }
+  } catch (streamError) {
+    if (signal?.aborted) {
+      throw new ChatApiError('The request was cancelled.')
+    }
+    throw streamError instanceof ChatApiError
+      ? streamError
+      : new ChatApiError('The response was interrupted. Please try again.', {
+          status: 502,
+        })
+  } finally {
+    reader.cancel().catch(() => {})
   }
+
+  // No `complete` frame means the turn was never saved; do not present it as an answer.
+  if (!completedId) {
+    throw new ChatApiError('The response was interrupted. Please try again.', {
+      status: 502,
+    })
+  }
+
+  return { conversationId: completedId }
 }

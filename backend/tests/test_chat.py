@@ -1,3 +1,4 @@
+import json
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -40,9 +41,13 @@ def test_gemini_request_uses_selected_language_and_context(
     language: str,
     language_name: str,
 ) -> None:
-    generate_content = Mock(return_value=SimpleNamespace(text="A helpful response."))
+    generate_content_stream = Mock(
+        return_value=iter(
+            [SimpleNamespace(text="A helpful "), SimpleNamespace(text="response.")]
+        )
+    )
     fake_client = SimpleNamespace(
-        models=SimpleNamespace(generate_content=generate_content)
+        models=SimpleNamespace(generate_content_stream=generate_content_stream)
     )
     monkeypatch.setattr(gemini.genai, "Client", lambda **_: fake_client)
 
@@ -56,7 +61,7 @@ def test_gemini_request_uses_selected_language_and_context(
     )
 
     assert answer == "A helpful response."
-    call = generate_content.call_args.kwargs
+    call = generate_content_stream.call_args.kwargs
     assert call["model"] == gemini.settings.gemini_model
     assert language_name in call["config"].system_instruction
     assert "Never claim to provide a confirmed diagnosis" in call["config"].system_instruction
@@ -70,14 +75,32 @@ def test_gemini_request_uses_selected_language_and_context(
 
 def test_gemini_api_error_is_reported_as_service_error(monkeypatch) -> None:
     error = APIError(503, {"error": {"message": "temporarily unavailable"}})
-    generate_content = Mock(side_effect=error)
+    generate_content_stream = Mock(side_effect=error)
     fake_client = SimpleNamespace(
-        models=SimpleNamespace(generate_content=generate_content)
+        models=SimpleNamespace(generate_content_stream=generate_content_stream)
     )
     monkeypatch.setattr(gemini.genai, "Client", lambda **_: fake_client)
 
     with pytest.raises(gemini.GeminiServiceError):
         gemini.generate_medical_response("What can cause a cough?", "en")
+
+
+def test_gemini_stream_yields_chunks_and_reports_midstream_failure(monkeypatch) -> None:
+    error = APIError(503, {"error": {"message": "temporarily unavailable"}})
+
+    def chunks():
+        yield SimpleNamespace(text="Half a ")
+        raise error
+
+    fake_client = SimpleNamespace(
+        models=SimpleNamespace(generate_content_stream=lambda **_: chunks())
+    )
+    monkeypatch.setattr(gemini.genai, "Client", lambda **_: fake_client)
+
+    stream = gemini.open_medical_response_stream("What can cause a cough?", "en")
+    assert next(stream) == "Half a "
+    with pytest.raises(gemini.GeminiServiceError):
+        next(stream)
 
 
 def test_service_rejects_unsupported_language() -> None:
@@ -104,13 +127,30 @@ def test_chat_requires_auth_and_valid_request(client) -> None:
     assert unsupported_language.status_code == 422
 
 
-def test_chat_saves_and_reuses_authenticated_conversation(
+def _events(response) -> list[dict]:
+    return [
+        json.loads(line[len("data: ") :])
+        for line in response.text.splitlines()
+        if line.startswith("data: ")
+    ]
+
+
+def _stream(monkeypatch, handler):
+    monkeypatch.setattr(chat_api, "open_medical_response_stream", handler)
+
+
+def test_chat_streams_reply_and_reuses_conversation(
     client,
     monkeypatch,
 ) -> None:
     headers = _client_with_user(client)
-    generate = Mock(side_effect=["First answer.", "Second answer."])
-    monkeypatch.setattr(chat_api, "generate_medical_response", generate)
+    calls = []
+
+    def open_stream(message, language, history):
+        calls.append({"message": message, "language": language, "history": history})
+        return iter(["First ", "answer."] if len(calls) == 1 else ["Second answer."])
+
+    _stream(monkeypatch, open_stream)
 
     first = client.post(
         "/api/chat",
@@ -118,8 +158,11 @@ def test_chat_saves_and_reuses_authenticated_conversation(
         headers=headers,
     )
     assert first.status_code == 200
-    conversation_id = first.json()["conversation_id"]
-    assert first.json()["response"] == "First answer."
+    assert first.headers["content-type"].startswith("text/event-stream")
+    events = _events(first)
+    assert [event["type"] for event in events] == ["delta", "delta", "complete"]
+    assert "".join(event["text"] for event in events[:-1]) == "First answer."
+    conversation_id = events[-1]["conversation_id"]
 
     second = client.post(
         "/api/chat",
@@ -131,10 +174,51 @@ def test_chat_saves_and_reuses_authenticated_conversation(
         headers=headers,
     )
     assert second.status_code == 200
-    assert generate.call_args_list[1].args[2] == [
+    assert _events(second)[-1] == {"type": "complete", "conversation_id": conversation_id}
+    assert calls[1]["history"] == [
         {"role": "user", "content": "I have a cough."},
         {"role": "assistant", "content": "First answer."},
     ]
+
+
+def test_chat_reports_midstream_failure_without_saving(client, monkeypatch) -> None:
+    headers = _client_with_user(client)
+    saved = Mock()
+
+    def open_stream(*_):
+        def chunks():
+            yield "Partial "
+            raise gemini.GeminiServiceError("upstream failure")
+
+        return chunks()
+
+    _stream(monkeypatch, open_stream)
+    monkeypatch.setattr(chat_api, "save_conversation_turn", saved)
+
+    response = client.post(
+        "/api/chat",
+        json={"message": "I have a cough.", "language": "en"},
+        headers=headers,
+    )
+
+    assert response.status_code == 200
+    events = _events(response)
+    assert [event["type"] for event in events] == ["delta", "error"]
+    assert events[0]["text"] == "Partial "
+    saved.assert_not_called()
+
+
+def test_chat_reports_empty_stream_as_bad_gateway(client, monkeypatch) -> None:
+    headers = _client_with_user(client)
+    _stream(monkeypatch, lambda *_: iter(()))
+
+    response = client.post(
+        "/api/chat",
+        json={"message": "Question", "language": "en"},
+        headers=headers,
+    )
+
+    assert response.status_code == 502
 
 
 @pytest.mark.parametrize(
@@ -151,11 +235,11 @@ def test_chat_returns_useful_gemini_errors(
     expected_status: int,
 ) -> None:
     headers = _client_with_user(client)
-    monkeypatch.setattr(
-        chat_api,
-        "generate_medical_response",
-        Mock(side_effect=service_error),
-    )
+
+    def open_stream(*_):
+        raise service_error
+
+    _stream(monkeypatch, open_stream)
 
     response = client.post(
         "/api/chat",

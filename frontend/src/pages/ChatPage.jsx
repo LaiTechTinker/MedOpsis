@@ -48,6 +48,7 @@ function ChatPage() {
     const userMessageId = retry
       ? retryPayload.messageId
       : `user-${++messageSequenceRef.current}`
+    const assistantMessageId = `assistant-${++messageSequenceRef.current}`
     if (!retry) {
       setMessages((current) => [
         ...current,
@@ -55,6 +56,10 @@ function ChatPage() {
       ])
       setInput('')
     }
+    setMessages((current) => [
+      ...current.filter((item) => item.id !== assistantMessageId),
+      { id: assistantMessageId, role: 'assistant', text: '' },
+    ])
 
     setError('')
     setSending(true)
@@ -68,21 +73,27 @@ function ChatPage() {
         conversationId,
         token,
         signal: controller.signal,
+        onDelta: (delta) => {
+          if (generation !== generationRef.current) return
+          setMessages((current) =>
+            current.map((item) =>
+              item.id === assistantMessageId
+                ? { ...item, text: item.text + delta }
+                : item,
+            ),
+          )
+        },
       })
       if (generation !== generationRef.current) return
 
       setConversationId(result.conversationId)
-      setMessages((current) => [
-        ...current,
-        {
-          id: `assistant-${++messageSequenceRef.current}`,
-          role: 'assistant',
-          text: result.response,
-        },
-      ])
       setRetryPayload(null)
     } catch (requestError) {
       if (controller.signal.aborted || generation !== generationRef.current) return
+      // A partial answer was never saved, so drop it instead of showing it as a reply.
+      setMessages((current) =>
+        current.filter((item) => item.id !== assistantMessageId),
+      )
       if (requestError instanceof ChatApiError && requestError.status === 401) {
         expireSession()
         navigate('/login', {
@@ -146,6 +157,7 @@ function ChatPage() {
 
   const selectedLanguage =
     languages.find((item) => item.value === language)?.label || 'English'
+  const awaitingFirstToken = sending && !messages.at(-1)?.text
 
   return (
     <section className="flex min-h-[min(76vh,860px)] flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
@@ -245,7 +257,7 @@ function ChatPage() {
           ))
         )}
 
-        {sending && (
+        {awaitingFirstToken && (
           <div
             aria-label="MedOpsis is responding"
             className="flex items-center gap-3"
